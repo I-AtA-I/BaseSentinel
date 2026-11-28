@@ -48,26 +48,28 @@ jobs:
       - name: Install silently (clean computer, no BaseSentinel database yet)
         shell: pwsh
         run: |
+          function Fail($message) { Write-Host "::error::$message"; exit 1 }
           $installer = ".\dist\windows-server\installer\BaseSentinel-Server-Setup.exe"
           $process = Start-Process $installer -Wait -PassThru -ArgumentList @(
             "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
             "/LOG=$env:RUNNER_TEMP\server-install.log",
             "/AdminUser=ci-admin", "/AdminPassword=Ci-Password-12345", "/Port=$env:WEB_PORT"
           )
-          if ($process.ExitCode -ne 0) { throw "The installer exited with code $($process.ExitCode)." }
+          if ($process.ExitCode -ne 0) { Fail "The installer exited with code $($process.ExitCode)." }
 
       - name: Check the installed server
         shell: pwsh
         run: |
+          function Fail($message) { Write-Host "::error::$message"; exit 1 }
           $log = "$env:DATA_DIR\Server\Logs\setup.log"
           Get-Content $log
-          if (-not (Select-String -Path $log -Pattern "Installation finished." -Quiet)) { throw "The setup did not finish." }
+          if (-not (Select-String -Path $log -Pattern "Installation finished." -Quiet)) { Fail "The setup did not finish." }
 
           $database = Get-Service BaseSentinelDB
-          if ($database.Status -ne "Running") { throw "The BaseSentinelDB service is $($database.Status)." }
+          if ($database.Status -ne "Running") { Fail "The BaseSentinelDB service is $($database.Status)." }
 
           schtasks /Query /TN "BaseSentinel Server" | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "The start-at-boot task was not registered." }
+          if ($LASTEXITCODE -ne 0) { Fail "The start-at-boot task was not registered." }
 
           $answered = $false
           foreach ($attempt in 1..30) {
@@ -76,28 +78,29 @@ jobs:
               if ($response.StatusCode -eq 200) { $answered = $true; break }
             } catch { Start-Sleep -Seconds 2 }
           }
-          if (-not $answered) { throw "The web interface did not answer." }
+          if (-not $answered) { Fail "The web interface did not answer." }
 
           & "$env:INSTALL_DIR\BaseSentinelServer.exe" check-db
-          if ($LASTEXITCODE -ne 0) { throw "check-db failed." }
+          if ($LASTEXITCODE -ne 0) { Fail "check-db failed." }
 
       - name: Install again (upgrade must reuse the existing database)
         shell: pwsh
         run: |
+          function Fail($message) { Write-Host "::error::$message"; exit 1 }
           $installer = ".\dist\windows-server\installer\BaseSentinel-Server-Setup.exe"
           $process = Start-Process $installer -Wait -PassThru -ArgumentList @(
             "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
             "/LOG=$env:RUNNER_TEMP\server-upgrade.log"
           )
-          if ($process.ExitCode -ne 0) { throw "The upgrade exited with code $($process.ExitCode)." }
+          if ($process.ExitCode -ne 0) { Fail "The upgrade exited with code $($process.ExitCode)." }
 
           $log = "$env:DATA_DIR\Server\Logs\setup.log"
           if (-not (Select-String -Path $log -Pattern "nothing to create" -Quiet)) {
-            throw "The upgrade did not detect the existing database."
+            Fail "The upgrade did not detect the existing database."
           }
           # The log keeps both runs: the database must have been created exactly once.
           $created = @(Select-String -Path $log -Pattern "Creating the database").Count
-          if ($created -ne 1) { throw "The database was created $created times (expected once)." }
+          if ($created -ne 1) { Fail "The database was created $created times (expected once)." }
           $answered = $false
           foreach ($attempt in 1..30) {
             try {
@@ -105,19 +108,33 @@ jobs:
               if ($response.StatusCode -eq 200) { $answered = $true; break }
             } catch { Start-Sleep -Seconds 2 }
           }
-          if (-not $answered) { throw "The web interface did not answer after the upgrade." }
+          if (-not $answered) { Fail "The web interface did not answer after the upgrade." }
 
       - name: Uninstall
         shell: pwsh
         run: |
+          function Fail($message) { Write-Host "::error::$message"; exit 1 }
           $process = Start-Process "$env:INSTALL_DIR\unins000.exe" -Wait -PassThru `
             -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
-          if ($process.ExitCode -ne 0) { throw "The uninstaller exited with code $($process.ExitCode)." }
+          if ($process.ExitCode -ne 0) { Fail "The uninstaller exited with code $($process.ExitCode)." }
 
-          if (Get-Service BaseSentinelDB -ErrorAction SilentlyContinue) { throw "The database service was not removed." }
+          # Inno's uninstaller continues in a temporary copy after this process exits;
+          # it deletes unins000.exe last, so wait until that file is gone.
+          $deadline = (Get-Date).AddMinutes(3)
+          while ((Test-Path "$env:INSTALL_DIR\unins000.exe") -and ((Get-Date) -lt $deadline)) {
+            Start-Sleep -Seconds 2
+          }
+          if (Test-Path "$env:INSTALL_DIR\unins000.exe") { Fail "The uninstaller did not finish within 3 minutes." }
+
+          $removal = "$env:DATA_DIR\Server\Logs\uninstall.log"
+          if (Test-Path $removal) { Get-Content $removal }
+
+          $database = Get-Service BaseSentinelDB -ErrorAction SilentlyContinue
+          if ($database) { Fail "The database service was not removed (state: $($database.Status))." }
           schtasks /Query /TN "BaseSentinel Server" 2>$null | Out-Null
-          if ($LASTEXITCODE -eq 0) { throw "The start-at-boot task was not removed." }
-          if (-not (Test-Path "$env:DATA_DIR\Database\data")) { throw "The database files should be kept." }
+          if ($LASTEXITCODE -eq 0) { Fail "The start-at-boot task was not removed." }
+          if (-not (Test-Path "$env:DATA_DIR\Database\data")) { Fail "The database files should be kept." }
+          if (Test-Path "$env:INSTALL_DIR\mariadb\bin\mariadbd.exe") { Fail "The program files were not removed." }
 
       - name: Collect logs
         if: always()
