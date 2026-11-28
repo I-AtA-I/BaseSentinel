@@ -9,6 +9,7 @@ import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from basesentinel import server_setup
 from basesentinel_windows.startup import (
     task_exists,
     register_logon_task,
@@ -32,6 +33,10 @@ def _windowless_interpreter() -> str:
 
 
 def _log_path() -> Path:
+    configured = server_setup.log_directory()
+    if configured is not None:
+        configured.mkdir(parents=True, exist_ok=True)
+        return configured / "server.log"
     root = os.environ.get("LOCALAPPDATA") or os.environ.get("PROGRAMDATA")
     if not root:
         raise RuntimeError("LOCALAPPDATA and PROGRAMDATA are not available for the BaseSentinel server log.")
@@ -68,6 +73,14 @@ def _validate_server_options(host: str, port: int, threads: int) -> None:
 def run_server(args) -> int:
     _validate_server_options(args.host, args.port, args.threads)
     logger = _configure_logging()
+    if server_setup.is_frozen():
+        missing = server_setup.missing_settings()
+        if missing:
+            logger.error(
+                "The server is not configured (missing: %s). Run 'BaseSentinelServer.exe setup'.",
+                ", ".join(missing),
+            )
+            return 1
     try:
         from basesentinel import create_app
         from waitress import serve
@@ -210,6 +223,84 @@ def startup_status(args) -> int:
     return 0
 
 
+def _run_setup_step(action) -> int:
+    try:
+        action()
+    except server_setup.SetupError as exc:
+        print(f"Error: {exc}")
+        return 1
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        return 130
+    return 0
+
+
+def _wait_for_enter() -> None:
+    # The installer opens this in its own console window, which would otherwise
+    # disappear before the result can be read.
+    try:
+        input("\nPress Enter to close this window...")
+    except EOFError:
+        pass
+
+
+def setup_server(args) -> int:
+    """Interactive first-time setup: database, migrations, first admin, start at boot."""
+    code = _run_setup_step(server_setup.run_setup)
+    if server_setup.is_frozen():
+        _wait_for_enter()
+    return code
+
+
+def check_database(args) -> int:
+    def action():
+        server_setup.require_configuration()
+        server_setup.check_database_connection(
+            {key: os.environ.get(key, "") for key in server_setup.DATABASE_KEYS}
+        )
+        print("Database connection OK.")
+
+    return _run_setup_step(action)
+
+
+def migrate_database(args) -> int:
+    def action():
+        server_setup.require_configuration()
+        print("Applying database migrations...")
+        server_setup.run_migrations(server_setup.build_app())
+        print("Migrations applied.")
+
+    return _run_setup_step(action)
+
+
+def create_admin(args) -> int:
+    return _run_setup_step(server_setup.run_create_admin)
+
+
+def remove_service(args) -> int:
+    def action():
+        if server_setup.remove_service():
+            print("The BaseSentinel server task was stopped and removed.")
+        else:
+            print("The BaseSentinel server task was not installed.")
+
+    return _run_setup_step(action)
+
+
+def install_server(args) -> int:
+    """Unattended installation (database, configuration, admin, start at boot)."""
+    from basesentinel import server_install
+
+    return server_install.run_install(args.answers_file)
+
+
+def uninstall_server(args) -> int:
+    """Remove the server and database services; configuration and data are kept."""
+    from basesentinel import server_install
+
+    return server_install.run_uninstall()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="basesentinel-server")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -272,6 +363,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="Server port used to check whether the server is running.",
     )
     stop_parser.set_defaults(handler=stop_server)
+
+    install_parser = commands.add_parser(
+        "install",
+        help="Unattended installation used by the installer (database, admin, start at boot).",
+    )
+    install_parser.add_argument(
+        "--answers-file",
+        type=Path,
+        default=None,
+        help="JSON file written by the installer (administrator account, network access).",
+    )
+    install_parser.set_defaults(handler=install_server)
+    commands.add_parser(
+        "uninstall",
+        help="Remove the server and database services (configuration and data are kept).",
+    ).set_defaults(handler=uninstall_server)
+    commands.add_parser(
+        "setup",
+        help="Interactive first-time setup (database, migrations, first admin, start at boot).",
+    ).set_defaults(handler=setup_server)
+    commands.add_parser(
+        "check-db",
+        help="Check the configured database connection.",
+    ).set_defaults(handler=check_database)
+    commands.add_parser(
+        "migrate",
+        help="Apply database migrations (back up the database first).",
+    ).set_defaults(handler=migrate_database)
+    commands.add_parser(
+        "create-admin",
+        help="Create an administrator account.",
+    ).set_defaults(handler=create_admin)
+    commands.add_parser(
+        "service-remove",
+        help="Stop and remove the start-at-boot task and its firewall rule.",
+    ).set_defaults(handler=remove_service)
 
     startup_stop_parser = commands.add_parser(
         "startup-stop",

@@ -3,6 +3,10 @@ import os
 from dotenv import load_dotenv
 from sqlalchemy import URL
 
+from basesentinel.server_setup import load_environment
+
+# The installed server keeps its .env under %ProgramData%; this is a no-op from source.
+load_environment()
 load_dotenv()
 
 

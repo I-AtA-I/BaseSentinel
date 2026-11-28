@@ -1,0 +1,146 @@
+name: Windows server installer
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "packaging/windows/**"
+      - "src/basesentinel/**"
+      - "migrations/**"
+      - "pyproject.toml"
+      - ".github/workflows/windows-server-installer.yml"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-server-installer:
+    name: Build and test the Windows server installer
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      INSTALL_DIR: C:\Program Files\BaseSentinel Server
+      DATA_DIR: C:\ProgramData\BaseSentinel
+      WEB_PORT: "5099"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build server installer
+        shell: pwsh
+        run: .\packaging\windows\build-server.ps1
+
+      - name: Install silently (clean computer, no BaseSentinel database yet)
+        shell: pwsh
+        run: |
+          $installer = ".\dist\windows-server\installer\BaseSentinel-Server-Setup.exe"
+          $process = Start-Process $installer -Wait -PassThru -ArgumentList @(
+            "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+            "/LOG=$env:RUNNER_TEMP\server-install.log",
+            "/AdminUser=ci-admin", "/AdminPassword=Ci-Password-12345", "/Port=$env:WEB_PORT"
+          )
+          if ($process.ExitCode -ne 0) { throw "The installer exited with code $($process.ExitCode)." }
+
+      - name: Check the installed server
+        shell: pwsh
+        run: |
+          $log = "$env:DATA_DIR\Server\Logs\setup.log"
+          Get-Content $log
+          if (-not (Select-String -Path $log -Pattern "Installation finished." -Quiet)) { throw "The setup did not finish." }
+
+          $database = Get-Service BaseSentinelDB
+          if ($database.Status -ne "Running") { throw "The BaseSentinelDB service is $($database.Status)." }
+
+          schtasks /Query /TN "BaseSentinel Server" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "The start-at-boot task was not registered." }
+
+          $answered = $false
+          foreach ($attempt in 1..30) {
+            try {
+              $response = Invoke-WebRequest "http://127.0.0.1:$env:WEB_PORT/login" -UseBasicParsing
+              if ($response.StatusCode -eq 200) { $answered = $true; break }
+            } catch { Start-Sleep -Seconds 2 }
+          }
+          if (-not $answered) { throw "The web interface did not answer." }
+
+          & "$env:INSTALL_DIR\BaseSentinelServer.exe" check-db
+          if ($LASTEXITCODE -ne 0) { throw "check-db failed." }
+
+      - name: Install again (upgrade must reuse the existing database)
+        shell: pwsh
+        run: |
+          $installer = ".\dist\windows-server\installer\BaseSentinel-Server-Setup.exe"
+          $process = Start-Process $installer -Wait -PassThru -ArgumentList @(
+            "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART",
+            "/LOG=$env:RUNNER_TEMP\server-upgrade.log"
+          )
+          if ($process.ExitCode -ne 0) { throw "The upgrade exited with code $($process.ExitCode)." }
+
+          $log = "$env:DATA_DIR\Server\Logs\setup.log"
+          if (-not (Select-String -Path $log -Pattern "nothing to create" -Quiet)) {
+            throw "The upgrade did not detect the existing database."
+          }
+          # The log keeps both runs: the database must have been created exactly once.
+          $created = @(Select-String -Path $log -Pattern "Creating the database").Count
+          if ($created -ne 1) { throw "The database was created $created times (expected once)." }
+          $answered = $false
+          foreach ($attempt in 1..30) {
+            try {
+              $response = Invoke-WebRequest "http://127.0.0.1:$env:WEB_PORT/login" -UseBasicParsing
+              if ($response.StatusCode -eq 200) { $answered = $true; break }
+            } catch { Start-Sleep -Seconds 2 }
+          }
+          if (-not $answered) { throw "The web interface did not answer after the upgrade." }
+
+      - name: Uninstall
+        shell: pwsh
+        run: |
+          $process = Start-Process "$env:INSTALL_DIR\unins000.exe" -Wait -PassThru `
+            -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+          if ($process.ExitCode -ne 0) { throw "The uninstaller exited with code $($process.ExitCode)." }
+
+          if (Get-Service BaseSentinelDB -ErrorAction SilentlyContinue) { throw "The database service was not removed." }
+          schtasks /Query /TN "BaseSentinel Server" 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) { throw "The start-at-boot task was not removed." }
+          if (-not (Test-Path "$env:DATA_DIR\Database\data")) { throw "The database files should be kept." }
+
+      - name: Collect logs
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path logs -Force | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\server-*.log" logs -ErrorAction SilentlyContinue
+          Copy-Item "$env:DATA_DIR\Server\Logs\*" logs -ErrorAction SilentlyContinue
+          Get-ChildItem "$env:DATA_DIR\Database\data\*.err" -ErrorAction SilentlyContinue | Copy-Item -Destination logs
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-installer-logs
+          path: logs
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: BaseSentinel-Windows-Server
+          path: dist/windows-server/installer/BaseSentinel-Server-Setup.exe
+          if-no-files-found: error
+          retention-days: 30
