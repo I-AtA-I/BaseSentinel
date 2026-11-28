@@ -135,6 +135,9 @@ jobs:
           if ($LASTEXITCODE -eq 0) { Fail "The start-at-boot task was not removed." }
           if (-not (Test-Path "$env:DATA_DIR\Database\data")) { Fail "The database files should be kept." }
           if (Test-Path "$env:INSTALL_DIR\mariadb\bin\mariadbd.exe") { Fail "The program files were not removed." }
+          # GitHub ends every pwsh step with "exit $LASTEXITCODE". The schtasks query above
+          # is supposed to fail (the task is gone), so reset the code or the step fails.
+          exit 0
 
       - name: Collect logs
         if: always()
