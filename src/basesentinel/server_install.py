@@ -561,14 +561,30 @@ def run_install(answers_path: Path | None) -> int:
 
 
 def run_uninstall() -> int:
-    """Remove the services. The configuration, logs and database files are kept."""
-    log = SetupLog(None)
+    """Remove the services. The configuration, logs and database files are kept.
+
+    Every step runs even when an earlier one fails, so a problem with the server
+    task can never leave the database service behind.
+    """
+    log_dir = None
     try:
-        if server_setup.remove_service():
-            log("The BaseSentinel server task was stopped and removed.")
-        if remove_database_service(log):
-            log("The BaseSentinel database service was stopped and removed (the data is kept).")
-    except SetupError as exc:
-        log(f"ERROR: {exc}")
-        return 1
-    return 0
+        log_dir = server_setup.log_directory()
+    except SetupError:
+        pass
+    log = SetupLog(log_dir / "uninstall.log" if log_dir else None)
+    log("BaseSentinel server removal started.")
+
+    steps = (
+        ("server task", server_setup.remove_service),
+        ("database service", lambda: remove_database_service(log)),
+    )
+    failures = 0
+    for description, step in steps:
+        try:
+            if step():
+                log(f"The BaseSentinel {description} was stopped and removed.")
+        except Exception as exc:  # noqa: BLE001 - keep going and report at the end
+            failures += 1
+            log(f"ERROR while removing the {description}: {exc}")
+    log("Removal finished." if not failures else "Removal finished with errors.")
+    return 1 if failures else 0

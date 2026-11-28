@@ -549,6 +549,22 @@ def test_uninstall_removes_both_services_but_keeps_the_data(monkeypatch, home):
     assert data.is_dir()
 
 
+def test_a_failing_server_task_never_leaves_the_database_service_behind(monkeypatch, home):
+    calls = []
+
+    def broken():
+        raise RuntimeError("schtasks failed")  # not a SetupError
+
+    monkeypatch.setattr(server_setup, "remove_service", broken)
+    monkeypatch.setattr(server_install, "remove_database_service", lambda log: calls.append("db-service") or True)
+
+    assert server_install.run_uninstall() == 1
+
+    assert calls == ["db-service"]
+    log = (home / "Logs" / "uninstall.log").read_text(encoding="utf-8")
+    assert "schtasks failed" in log and "finished with errors" in log
+
+
 def test_database_service_is_stopped_before_it_is_deleted(monkeypatch):
     sc_calls = []
     states = iter([4, 4, 1])  # running, still running while stopping, then stopped
