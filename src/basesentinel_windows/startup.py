@@ -11,6 +11,10 @@ from typing import Sequence
 _NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 ET.register_namespace("", _NAMESPACE)
 
+# schtasks and the Task Scheduler COM calls (through PowerShell) can take well over
+# five seconds on a freshly booted or small virtual machine.
+_SCHEDULER_TIMEOUT = 30
+
 
 def _hidden_subprocess_kwargs() -> dict[str, int]:
     """Prevent Task Scheduler helper processes from opening console windows."""
@@ -136,11 +140,11 @@ def _run_schtasks(arguments: list[str]) -> subprocess.CompletedProcess[str]:
             capture_output=True,
             text=True,
             check=False,
-            timeout=5,
+            timeout=_SCHEDULER_TIMEOUT,
             **_hidden_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("Windows Task Scheduler did not respond within 5 seconds.") from exc
+        raise RuntimeError(f"Windows Task Scheduler did not respond within {_SCHEDULER_TIMEOUT} seconds.") from exc
     except OSError as exc:
         raise RuntimeError(f"Could not run Windows Task Scheduler command: {exc}") from exc
 
@@ -206,11 +210,11 @@ def task_exists(task_name: str) -> bool:
             capture_output=True,
             text=True,
             check=False,
-            timeout=5,
+            timeout=_SCHEDULER_TIMEOUT,
             **_hidden_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("Windows Task Scheduler did not respond within 5 seconds.") from exc
+        raise RuntimeError(f"Windows Task Scheduler did not respond within {_SCHEDULER_TIMEOUT} seconds.") from exc
     except OSError as exc:
         raise RuntimeError(f"Could not query Windows Task Scheduler: {exc}") from exc
     return result.returncode == 0
@@ -239,7 +243,7 @@ def is_task_running(task_name: str) -> bool:
             capture_output=True,
             text=True,
             check=False,
-            timeout=5,
+            timeout=_SCHEDULER_TIMEOUT,
             **_hidden_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired as exc:
@@ -586,7 +590,7 @@ def is_system_boot_task(task_name: str) -> bool:
             capture_output=True,
             text=True,
             check=False,
-            timeout=5,
+            timeout=_SCHEDULER_TIMEOUT,
             **_hidden_subprocess_kwargs(),
         )
     except subprocess.TimeoutExpired as exc:

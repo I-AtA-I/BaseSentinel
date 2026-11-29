@@ -891,6 +891,17 @@ class AgentWindow:
             )
 
     def _refresh_queue_table(self) -> None:
+        if self.system_wide_installed:
+            # The SYSTEM collector keeps its queue in ProgramData\BaseSentinel\Data, which
+            # standard users cannot read. The per-user queue below would always look empty.
+            for item in self.queue_table.get_children():
+                self.queue_table.delete(item)
+            self.queue_value.set("Protected")
+            self.queue_status.set(
+                "The system-wide collector keeps its queue in ProgramData "
+                "(administrator access only), so it cannot be listed here."
+            )
+            return
         try:
             queue = EventQueue(default_data_dir() / "events.sqlite3")
             pending = queue.pending(limit=50)

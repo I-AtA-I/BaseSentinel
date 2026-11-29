@@ -24,6 +24,10 @@ _EVENT_MAP = {
     4733: ("account", "group.member_removed", 6),
     6416: ("system", "device.usb_storage_recognized", 5),
     1102: ("audit", "security_log.cleared", 9),
+    4946: ("firewall", "firewall.rule_added", 6),
+    4947: ("firewall", "firewall.rule_modified", 6),
+    4948: ("firewall", "firewall.rule_deleted", 6),
+    4950: ("firewall", "firewall.setting_changed", 8),
 }
 _ALLOWED_EVENT_FIELDS = {
     "TargetUserName", "SubjectUserName", "IpAddress", "WorkstationName",
@@ -35,6 +39,7 @@ _ALLOWED_EVENT_FIELDS = {
     "DeviceDescription", "DeviceName", "ClassId", "ClassName",
     "VendorIds", "CompatibleIds", "LocationInformation", "LocationPaths",
     "ContainerId", "ManufacturerName",
+    "ProfileChanged", "RuleId", "RuleName", "SettingType", "SettingValue",
     "Threat Name", "Path", "Process Name", "Detection Time", "Action Name",
     "Error Code", "Detection User", "Origin Name", "Source Name", "Type",
     "Pre Execution Status", "Post Clean Status", "Action Success",
@@ -42,7 +47,9 @@ _ALLOWED_EVENT_FIELDS = {
     "ID", "Threat ID", "Category", "Detection Origin", "Detection Type",
     "Detection Source", "User", "Action", "Action Status", "Error description",
 }
-_MAX_BATCH = 1000
+_MAX_BATCH = 500
+# Event log reads go through PowerShell, which is slow on small virtual machines.
+_POWERSHELL_TIMEOUT = 120
 _PNP_AUDIT_SUBCATEGORY = "{0CCE9248-69AE-11D9-BED3-505054503030}"
 _REQUIRED_AUDIT_POLICIES = (
     ("Logon", "{0CCE9215-69AE-11D9-BED3-505054503030}", True),
@@ -53,6 +60,7 @@ _REQUIRED_AUDIT_POLICIES = (
     ("Security Group Management", "{0CCE9237-69AE-11D9-BED3-505054503030}", True),
     ("Plug and Play Events", "{0CCE9248-69AE-11D9-BED3-505054503030}", False),
     ("Other System Events", "{0CCE9214-69AE-11D9-BED3-505054503030}", False),
+    ("MPSSVC Rule-Level Policy Change", "{0CCE9232-69AE-11D9-BED3-505054503030}", False),
 )
 
 
@@ -172,7 +180,7 @@ try {{
     }}
 
     if ($checkpoint -gt $latestId) {{ $checkpoint = 0 }}
-    $xpath = "*[System[(EventID=4624 or EventID=4625 or EventID=4672 or EventID=4697 or EventID=4719 or EventID=4720 or EventID=4722 or EventID=4723 or EventID=4724 or EventID=4725 or EventID=4726 or EventID=4732 or EventID=4733 or EventID=6416 or EventID=1102) and (EventRecordID > $checkpoint)]]"
+    $xpath = "*[System[(EventID=4624 or EventID=4625 or EventID=4672 or EventID=4697 or EventID=4719 or EventID=4720 or EventID=4722 or EventID=4723 or EventID=4724 or EventID=4725 or EventID=4726 or EventID=4732 or EventID=4733 or EventID=6416 or EventID=1102 or EventID=4946 or EventID=4947 or EventID=4948 or EventID=4950) and (EventRecordID > $checkpoint)]]"
 
     $events = @(Get-WinEvent -LogName 'Security' -FilterXPath $xpath -Oldest -MaxEvents {_max_batch} -ErrorAction SilentlyContinue | ForEach-Object {{
         [pscustomobject]@{{
@@ -243,7 +251,7 @@ def collect_security_events(last_record_id: int = 0) -> tuple[list[dict], int]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=45,
+            timeout=_POWERSHELL_TIMEOUT,
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -400,7 +408,7 @@ def collect_defender_events(last_record_id: int = 0) -> tuple[list[dict], int]:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=45,
+            timeout=_POWERSHELL_TIMEOUT,
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
