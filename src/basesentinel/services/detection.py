@@ -95,9 +95,43 @@ class DetectionService:
             "A Windows Defender Firewall rule was deleted. Verify the change.",
             6,
         ),
+        "device.usb_keyboard_recognized": (
+            "USB keyboard or HID device connected",
+            "Windows recognized a new USB keyboard or human interface device. Verify that the device is expected, because malicious USB devices often present themselves as keyboards.",
+            7,
+        ),
+        "defender.realtime_protection_disabled": (
+            "Microsoft Defender real-time protection disabled",
+            "Microsoft Defender real-time protection was turned off. Verify that the change was authorized.",
+            9,
+        ),
     }
     FAILED_LOGIN_THRESHOLD = 5
     FAILED_LOGIN_WINDOW = timedelta(minutes=5)
+    FAILED_LOGIN_SOURCE_RULE = "failed_logins_from_source"
+    FAILED_LOGIN_SOURCE_THRESHOLD = 10
+    IGNORED_SOURCE_ADDRESSES = {
+        "",
+        "-",
+        "::1",
+        "127.0.0.1",
+        "::ffff:127.0.0.1",
+        "localhost",
+    }
+    USB_DEVICE_EVENT_TYPES = {
+        "device.usb_storage_recognized",
+        "device.usb_keyboard_recognized",
+    }
+    USB_MEDIA_LABELS = {
+        "flash_drive": (
+            "USB flash drive connected",
+            "A USB flash drive was connected. Verify that the device is authorized for this endpoint.",
+        ),
+        "external_disk": (
+            "External USB disk connected",
+            "An external USB hard disk or SSD was connected. Verify that the device is authorized for this endpoint.",
+        ),
+    }
 
     @staticmethod
     def _fingerprint(value: str) -> str:
@@ -120,7 +154,7 @@ class DetectionService:
 
     @classmethod
     def _important_event_deduplication_key(cls, event: SecurityEvent) -> str:
-        if event.event_type == "device.usb_storage_recognized":
+        if event.event_type in cls.USB_DEVICE_EVENT_TYPES:
             device_id = cls._usb_storage_device_id(event)
             if device_id is not None:
                 return cls._fingerprint(
@@ -128,6 +162,48 @@ class DetectionService:
                 )
 
         return cls._fingerprint(f"{event.agent_id}:{event.event_uid}")
+
+    @classmethod
+    def _usb_media_labels(
+        cls,
+        event: SecurityEvent,
+        title: str,
+        description: str,
+    ) -> tuple[str, str]:
+        """Name flash drives and external disks when the agent classified the media."""
+        if event.event_type != "device.usb_storage_recognized":
+            return title, description
+
+        data = event.event_data if isinstance(event.event_data, dict) else {}
+        kind = data.get("MediaKind")
+        labels = cls.USB_MEDIA_LABELS.get(kind) if isinstance(kind, str) else None
+        if labels is None:
+            return title, description
+
+        model = str(data.get("StorageModel") or "").strip()
+        size = str(data.get("StorageSizeGB") or "").strip()
+        extra = ""
+        if model or size:
+            extra = " Device: " + (model or "unknown model")
+            if size:
+                extra += f", {size} GB"
+            extra += "."
+        return labels[0], labels[1] + extra
+
+    @staticmethod
+    def _failed_login_username(event_data: dict) -> str | None:
+        """Read the account from generic ("username") or Windows ("TargetUserName") data."""
+        for key in ("username", "TargetUserName"):
+            raw_value = event_data.get(key)
+            if not isinstance(raw_value, str):
+                continue
+            value = raw_value.strip().lower()
+            if not value:
+                continue
+            if value == "-" or len(value) > 256:
+                return None
+            return value
+        return None
 
     @staticmethod
     def _lock_agent(agent_id):
@@ -181,6 +257,11 @@ class DetectionService:
 
                 if alert is not None:
                     alerts.append(alert)
+
+                source_alert = cls._detect_failed_logins_from_source(event)
+
+                if source_alert is not None:
+                    alerts.append(source_alert)
 
             alerts.extend(cls._detect_custom_rules(event))
 
@@ -317,6 +398,7 @@ class DetectionService:
         rule: tuple[str, str, int],
     ) -> Alert:
         title, description, severity = rule
+        title, description = cls._usb_media_labels(event, title, description)
         deduplication_key = cls._important_event_deduplication_key(event)
         existing = db.session.scalar(
             select(Alert)
@@ -461,14 +543,9 @@ class DetectionService:
         if not isinstance(event_data, dict):
             return None
 
-        raw_username = event_data.get("username")
+        username = cls._failed_login_username(event_data)
 
-        if not isinstance(raw_username, str):
-            return None
-
-        username = raw_username.strip().lower()
-
-        if not username or len(username) > 256:
+        if username is None:
             return None
 
         window_start, window_end = cls._get_failed_login_window(
@@ -476,8 +553,15 @@ class DetectionService:
         )
 
         username_expression = func.lower(
-            func.trim(
-                SecurityEvent.event_data["username"].as_string()
+            func.coalesce(
+                func.nullif(
+                    func.trim(SecurityEvent.event_data["username"].as_string()),
+                    "",
+                ),
+                func.nullif(
+                    func.trim(SecurityEvent.event_data["TargetUserName"].as_string()),
+                    "",
+                ),
             )
         )
 
@@ -559,6 +643,109 @@ class DetectionService:
 
         return alert
 
+
+    @classmethod
+    def _detect_failed_logins_from_source(
+        cls,
+        event: SecurityEvent,
+    ) -> Alert | None:
+        """Detect password spraying: many failed sign-ins from one source address."""
+        event_data = event.event_data
+
+        if not isinstance(event_data, dict):
+            return None
+
+        raw_address = event_data.get("IpAddress")
+
+        if not isinstance(raw_address, str):
+            return None
+
+        address = raw_address.strip().lower()
+
+        if address in cls.IGNORED_SOURCE_ADDRESSES or len(address) > 64:
+            return None
+
+        window_start, window_end = cls._get_failed_login_window(
+            event.occurred_at
+        )
+
+        address_expression = func.lower(
+            func.trim(SecurityEvent.event_data["IpAddress"].as_string())
+        )
+
+        matching_events = db.session.scalars(
+            select(SecurityEvent)
+            .where(
+                SecurityEvent.agent_id == event.agent_id,
+                SecurityEvent.category == "authentication",
+                SecurityEvent.event_type == "login.failed",
+                SecurityEvent.occurred_at >= window_start,
+                SecurityEvent.occurred_at < window_end,
+                address_expression == address,
+            )
+            .order_by(
+                SecurityEvent.occurred_at.asc(),
+                SecurityEvent.id.asc(),
+            )
+        ).all()
+
+        if len(matching_events) < cls.FAILED_LOGIN_SOURCE_THRESHOLD:
+            return None
+
+        deduplication_key = cls._fingerprint(
+            f"{event.agent_id}:source:{address}:{window_start.isoformat()}"
+        )
+
+        existing = db.session.scalar(
+            select(Alert)
+            .where(
+                Alert.rule_key == cls.FAILED_LOGIN_SOURCE_RULE,
+                Alert.deduplication_key == deduplication_key,
+            )
+            .with_for_update()
+        )
+
+        first_seen = matching_events[0].occurred_at
+        last_seen = matching_events[-1].occurred_at
+        now = utcnow_naive()
+
+        if existing is not None:
+            existing.occurrence_count = len(matching_events)
+            existing.last_seen_at = last_seen
+            existing.updated_at = now
+
+            if existing.status != "open":
+                existing.status = "open"
+                existing.acknowledged_by_user_id = None
+                existing.acknowledged_at = None
+                existing.resolved_at = None
+
+            return existing
+
+        alert = Alert(
+            rule_key=cls.FAILED_LOGIN_SOURCE_RULE,
+            title="Repeated failed sign-ins from one source",
+            description=(
+                f"At least {cls.FAILED_LOGIN_SOURCE_THRESHOLD} failed "
+                f"authentication events from source address {address} were "
+                "recorded within a five-minute UTC window. This can indicate "
+                "password spraying or a brute-force attempt."
+            ),
+            severity=8,
+            status="open",
+            agent_id=event.agent_id,
+            source_event_id=event.id,
+            deduplication_key=deduplication_key,
+            occurrence_count=len(matching_events),
+            first_seen_at=first_seen,
+            last_seen_at=last_seen,
+            created_at=now,
+            updated_at=now,
+        )
+
+        db.session.add(alert)
+
+        return alert
 
     @classmethod
     def _detect_custom_rules(cls, event: SecurityEvent) -> list[Alert]:

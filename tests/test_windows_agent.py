@@ -455,7 +455,7 @@ def test_security_collector_detects_new_usb_storage_device(monkeypatch):
     assert events[0]["event_data"]["DeviceDescription"] == "USB Mass Storage Device"
 
 
-def test_security_collector_ignores_non_storage_pnp_events_but_advances_checkpoint(monkeypatch):
+def test_security_collector_reports_usb_keyboards_and_advances_checkpoint(monkeypatch):
     import subprocess
     from basesentinel_agent import windows_eventlog
 
@@ -482,8 +482,10 @@ def test_security_collector_ignores_non_storage_pnp_events_but_advances_checkpoi
     monkeypatch.setattr(windows_eventlog.subprocess, "run", fake_run)
     events, checkpoint = windows_eventlog.collect_security_events()
 
-    assert events == []
     assert checkpoint == 642
+    assert len(events) == 1
+    assert events[0]["event_type"] == "device.usb_keyboard_recognized"
+    assert events[0]["severity"] == 7
 
 
 def test_security_collector_queries_expanded_event_ids(monkeypatch):

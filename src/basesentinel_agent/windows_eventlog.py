@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import uuid
 import xml.etree.ElementTree as ET
@@ -235,6 +236,138 @@ def _is_usb_storage_device(event_data: dict) -> bool:
     )
 
 
+_USB_PERIPHERAL_CLASSES = {
+    "mouse", "hidclass", "net", "image", "camera", "bluetooth",
+    "ports", "modem", "smartcardreader", "wpd", "media", "printer",
+}
+
+
+def _normalize_device_id(value) -> str:
+    """Casefold a device id and collapse repeated backslashes."""
+    return re.sub(r"\\+", lambda _match: "\\", str(value or "").casefold())
+
+
+def _usb_device_kind(event_data: dict) -> str | None:
+    """Classify a Plug and Play record as storage, keyboard, peripheral or unrelated."""
+    if _is_usb_storage_device(event_data):
+        return "storage"
+
+    identifiers = _normalize_device_id(
+        " ".join(
+            str(event_data.get(key) or "")
+            for key in ("DeviceId", "DeviceInstanceId", "CompatibleIds")
+        )
+    )
+    if "usb\\vid_" not in identifiers and "hid\\vid_" not in identifiers:
+        return None
+
+    class_name = str(event_data.get("ClassName") or "").casefold()
+    if class_name == "keyboard":
+        return "keyboard"
+    if class_name in _USB_PERIPHERAL_CLASSES:
+        return "peripheral"
+    return None
+
+
+# Win32_DiskDrive reports "Removable Media" for flash drives and "External hard disk
+# media" for external disks. This text is never passed through str.format.
+_USB_INVENTORY_POWERSHELL = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+try {
+    $drives = @(Get-CimInstance -ClassName Win32_DiskDrive -Filter "InterfaceType='USB'" | ForEach-Object {
+        [pscustomobject]@{
+            PnpId = [string]$_.PNPDeviceID
+            Media = [string]$_.MediaType
+            Model = [string]$_.Model
+            Size = [string]$_.Size
+        }
+    })
+    ConvertTo-Json -InputObject $drives -Compress
+}
+catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 2
+}
+"""
+
+
+def _usb_storage_inventory() -> list[dict]:
+    """Return the connected USB disks, or an empty list when WMI cannot be queried."""
+    try:
+        result = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                _USB_INVENTORY_POWERSHELL,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if result.returncode != 0:
+            return []
+        parsed = json.loads(result.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [item for item in parsed if isinstance(item, dict)]
+
+
+def _device_serial(identifier: str) -> str:
+    last_segment = _normalize_device_id(identifier).rsplit("\\", 1)[-1]
+    return re.sub(r"&\d+$", "", last_segment)
+
+
+def _usb_media_details(event_data: dict, inventory: list[dict]) -> dict:
+    """Describe the media type of the USB disk behind a Plug and Play record.
+
+    The classification is a heuristic: it depends on what the USB device reports to
+    Windows and on the disk still being connected when the event is collected.
+    """
+    identifiers = [
+        _normalize_device_id(event_data.get(key))
+        for key in ("DeviceId", "DeviceInstanceId")
+    ]
+    for drive in inventory:
+        pnp_id = _normalize_device_id(drive.get("PnpId"))
+        if not pnp_id:
+            continue
+        for identifier in identifiers:
+            if not identifier:
+                continue
+            serial = _device_serial(identifier)
+            if identifier != pnp_id and not (len(serial) >= 6 and serial in pnp_id):
+                continue
+
+            media = str(drive.get("Media") or "").casefold()
+            if media == "removable media":
+                kind = "flash_drive"
+            elif media == "external hard disk media":
+                kind = "external_disk"
+            else:
+                kind = "unknown"
+            details = {"MediaKind": kind}
+            model = str(drive.get("Model") or "").strip()[:128]
+            if model:
+                details["StorageModel"] = model
+            try:
+                size_gb = round(int(str(drive.get("Size") or "0")) / 1_000_000_000)
+            except ValueError:
+                size_gb = 0
+            if size_gb > 0:
+                details["StorageSizeGB"] = str(size_gb)
+            return details
+    return {"MediaKind": "unknown"}
+
+
 def collect_security_events(last_record_id: int = 0) -> tuple[list[dict], int]:
     """Read the next ordered batch of allowlisted Security events."""
     if type(last_record_id) is not int or last_record_id < 0:
@@ -292,6 +425,7 @@ def collect_security_events(last_record_id: int = 0) -> tuple[list[dict], int]:
 
     events = []
     record_ids = []
+    usb_inventory: list[dict] | None = None
     for item in raw["Events"]:
         if not isinstance(item, dict) or item.get("Id") not in _EVENT_MAP:
             continue
@@ -309,9 +443,19 @@ def collect_security_events(last_record_id: int = 0) -> tuple[list[dict], int]:
         except (KeyError, ValueError, ET.ParseError, TypeError):
             continue
         record_ids.append(record_id)
-        if item["Id"] == 6416 and not _is_usb_storage_device(event_data):
-            # Keep the checkpoint moving, but do not report unrelated USB devices.
-            continue
+        if item["Id"] == 6416:
+            device_kind = _usb_device_kind(event_data)
+            if device_kind is None:
+                # Keep the checkpoint moving, but do not report unrelated devices.
+                continue
+            if device_kind == "keyboard":
+                event_type, severity = "device.usb_keyboard_recognized", 7
+            elif device_kind == "peripheral":
+                event_type, severity = "device.usb_peripheral_recognized", 2
+            else:
+                if usb_inventory is None:
+                    usb_inventory = _usb_storage_inventory()
+                event_data.update(_usb_media_details(event_data, usb_inventory))
         event_data.update({"record_id": record_id, "computer": computer})
         message = str(
             item.get("Message") or f"Windows Security event {item['Id']}"
@@ -351,6 +495,7 @@ _DEFENDER_EVENT_MAP = {
     1117: ("application", "malware.remediation_completed", 3),
     1118: ("application", "malware.remediation_failed", 10),
     1121: ("application", "attack_surface_reduction.blocked", 8),
+    5001: ("application", "defender.realtime_protection_disabled", 9),
 }
 
 
@@ -371,7 +516,7 @@ try {{
         if ($null -ne $latest) {{ $latestId = [long]$latest.RecordId }}
     }}
     if ($checkpoint -gt $latestId) {{ $checkpoint = 0 }}
-    $xpath = "*[System[(EventID=1116 or EventID=1117 or EventID=1118 or EventID=1121) and (EventRecordID > $checkpoint)]]"
+    $xpath = "*[System[(EventID=1116 or EventID=1117 or EventID=1118 or EventID=1121 or EventID=5001) and (EventRecordID > $checkpoint)]]"
     $events = @(Get-WinEvent -LogName $channel -FilterXPath $xpath -Oldest -MaxEvents {_max_batch} -ErrorAction SilentlyContinue | ForEach-Object {{
         [pscustomobject]@{{
             Id = $_.Id
