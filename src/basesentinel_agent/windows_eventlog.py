@@ -49,6 +49,13 @@ _ALLOWED_EVENT_FIELDS = {
     "Detection Source", "User", "Action", "Action Status", "Error description",
 }
 _MAX_BATCH = 500
+
+# Collect only events from the last day. A fresh installation (or an agent that was
+# stopped for a long time) must not replay the whole log oldest-first: that delays
+# every current event by hours, raises stale alerts and fills the dashboard with
+# history that is outside its default 24-hour window.
+_MAX_EVENT_AGE_HOURS = 24
+_MAX_EVENT_AGE_MS = _MAX_EVENT_AGE_HOURS * 60 * 60 * 1000
 # Event log reads go through PowerShell, which is slow on small virtual machines.
 _POWERSHELL_TIMEOUT = 120
 _PNP_AUDIT_SUBCATEGORY = "{0CCE9248-69AE-11D9-BED3-505054503030}"
@@ -164,6 +171,8 @@ def configure_required_audit_policy() -> list[str]:
 # The only interpolated value is a validated integer Windows EventRecordID.
 _POWERSHELL = r"""
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [Console]::OutputEncoding
 $checkpoint = {record_id}
 
 try {{
@@ -181,7 +190,7 @@ try {{
     }}
 
     if ($checkpoint -gt $latestId) {{ $checkpoint = 0 }}
-    $xpath = "*[System[(EventID=4624 or EventID=4625 or EventID=4672 or EventID=4697 or EventID=4719 or EventID=4720 or EventID=4722 or EventID=4723 or EventID=4724 or EventID=4725 or EventID=4726 or EventID=4732 or EventID=4733 or EventID=6416 or EventID=1102 or EventID=4946 or EventID=4947 or EventID=4948 or EventID=4950) and (EventRecordID > $checkpoint)]]"
+    $xpath = "*[System[(EventID=4624 or EventID=4625 or EventID=4672 or EventID=4697 or EventID=4719 or EventID=4720 or EventID=4722 or EventID=4723 or EventID=4724 or EventID=4725 or EventID=4726 or EventID=4732 or EventID=4733 or EventID=6416 or EventID=1102 or EventID=4946 or EventID=4947 or EventID=4948 or EventID=4950) and (EventRecordID > $checkpoint) and TimeCreated[timediff(@SystemTime) <= {_max_age_ms}]]]"
 
     $events = @(Get-WinEvent -LogName 'Security' -FilterXPath $xpath -Oldest -MaxEvents {_max_batch} -ErrorAction SilentlyContinue | ForEach-Object {{
         [pscustomobject]@{{
@@ -376,6 +385,7 @@ def collect_security_events(last_record_id: int = 0) -> tuple[list[dict], int]:
     script = _POWERSHELL.format(
         record_id=last_record_id,
         _max_batch=_MAX_BATCH,
+        _max_age_ms=_MAX_EVENT_AGE_MS,
     )
     try:
         result = subprocess.run(
@@ -516,7 +526,7 @@ try {{
         if ($null -ne $latest) {{ $latestId = [long]$latest.RecordId }}
     }}
     if ($checkpoint -gt $latestId) {{ $checkpoint = 0 }}
-    $xpath = "*[System[(EventID=1116 or EventID=1117 or EventID=1118 or EventID=1121 or EventID=5001) and (EventRecordID > $checkpoint)]]"
+    $xpath = "*[System[(EventID=1116 or EventID=1117 or EventID=1118 or EventID=1121 or EventID=5001) and (EventRecordID > $checkpoint) and TimeCreated[timediff(@SystemTime) <= {_max_age_ms}]]]"
     $events = @(Get-WinEvent -LogName $channel -FilterXPath $xpath -Oldest -MaxEvents {_max_batch} -ErrorAction SilentlyContinue | ForEach-Object {{
         [pscustomobject]@{{
             Id = $_.Id
@@ -545,6 +555,7 @@ def collect_defender_events(last_record_id: int = 0) -> tuple[list[dict], int]:
     script = _DEFENDER_POWERSHELL.format(
         record_id=last_record_id,
         _max_batch=_MAX_BATCH,
+        _max_age_ms=_MAX_EVENT_AGE_MS,
     )
     try:
         result = subprocess.run(
