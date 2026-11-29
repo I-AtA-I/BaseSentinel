@@ -184,7 +184,7 @@ def test_task_scheduler_command_times_out_instead_of_waiting_forever(monkeypatch
     else:
         raise AssertionError("A Task Scheduler timeout must be reported.")
 
-    assert calls[0][1]["timeout"] == 5
+    assert calls[0][1]["timeout"] == startup._SCHEDULER_TIMEOUT
 
 
 
