@@ -75,6 +75,26 @@ class DetectionService:
             "Microsoft Defender Attack Surface Reduction blocked an action. Review the process and rule details.",
             8,
         ),
+        "firewall.setting_changed": (
+            "Windows Firewall setting changed",
+            "A Windows Defender Firewall setting was changed, for example the firewall was turned on or off for a profile. Verify that the change was authorized.",
+            8,
+        ),
+        "firewall.rule_added": (
+            "Windows Firewall rule added",
+            "A Windows Defender Firewall rule was added. Review the rule and who created it.",
+            6,
+        ),
+        "firewall.rule_modified": (
+            "Windows Firewall rule modified",
+            "A Windows Defender Firewall rule was modified. Verify the change.",
+            6,
+        ),
+        "firewall.rule_deleted": (
+            "Windows Firewall rule deleted",
+            "A Windows Defender Firewall rule was deleted. Verify the change.",
+            6,
+        ),
     }
     FAILED_LOGIN_THRESHOLD = 5
     FAILED_LOGIN_WINDOW = timedelta(minutes=5)

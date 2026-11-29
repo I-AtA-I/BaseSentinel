@@ -9,6 +9,7 @@ import socket
 import sys
 import threading
 import traceback
+from datetime import datetime
 from pathlib import Path
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -38,6 +39,43 @@ from basesentinel_agent.windows_eventlog import (
     collect_security_events,
     ensure_pnp_audit_activity,
 )
+
+
+# After a stop request the worker may still be inside a slow PowerShell call. When it has
+# not finished by then it exits with code 0 on its own, so Task Scheduler records a normal
+# exit (no 0x41306 "terminated" result and no RestartOnFailure respawn).
+_FORCED_EXIT_SECONDS = 10.0
+
+
+class _TimestampedStream:
+    """Prefix every log line with a local timestamp."""
+
+    def __init__(self, stream) -> None:
+        self._stream = stream
+        self._at_line_start = True
+
+    def write(self, text: str) -> int:
+        for chunk in text.splitlines(keepends=True):
+            if self._at_line_start:
+                stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+                self._stream.write(f"[{stamp}] ")
+            self._stream.write(chunk)
+            self._at_line_start = chunk.endswith("\n")
+        return len(text)
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+
+def _apply_audit_policy() -> None:
+    """Re-apply the required audit subcategories (success auditing only, never disables)."""
+    try:
+        from basesentinel_agent.windows_eventlog import configure_required_audit_policy
+
+        for warning in configure_required_audit_policy():
+            print(f"Windows audit policy warning: {warning}")
+    except Exception as exc:
+        print(f"Windows audit policy check failed: {exc}")
 
 
 def _queue() -> EventQueue:
@@ -130,6 +168,9 @@ def _collect_and_send(
         # Security log access is optional for a standard user account. Keep the
         # checkpoint unchanged so the agent retries if permissions are granted later.
         print(f"Windows Security telemetry unavailable: {exc}")
+
+    if stop_event is not None and stop_event.is_set():
+        return len(discovered), 0, len(queue), next_checkpoint
 
     defender_discovered = 0
     try:
@@ -372,6 +413,7 @@ def background_worker(args) -> int:
         raise
 
     stop_event = threading.Event()
+    worker_done = threading.Event()
 
     def watch_stop_file() -> None:
         while not stop_event.wait(0.25):
@@ -381,6 +423,23 @@ def background_worker(args) -> int:
                 except OSError:
                     pass
                 stop_event.set()
+                if not worker_done.wait(_FORCED_EXIT_SECONDS):
+                    print(
+                        "The worker did not stop within "
+                        f"{_FORCED_EXIT_SECONDS:g}s of the stop request; exiting."
+                    )
+                    try:
+                        if pid_path.read_text(encoding="ascii").strip() == worker_pid:
+                            pid_path.unlink()
+                    except OSError:
+                        pass
+                    try:
+                        sys.stdout.flush()
+                    except (OSError, ValueError):
+                        pass
+                    # Exiting releases the single-instance lock. SQLite transactions in
+                    # the local queue are atomic, so nothing is left half-written.
+                    os._exit(0)
                 break
 
     watcher = threading.Thread(target=watch_stop_file, daemon=True)
@@ -392,6 +451,7 @@ def background_worker(args) -> int:
         return _run_loop(args, stop_event, "running in background")
     finally:
         stop_event.set()
+        worker_done.set()
         try:
             try:
                 stop_path.unlink()
@@ -778,10 +838,16 @@ def startup_service_run(args) -> int:
     data_dir.mkdir(parents=True, exist_ok=True)
     log_path = data_dir / "agent.log"
 
-    with log_path.open("a", encoding="utf-8", buffering=1) as log_stream:
+    with log_path.open("a", encoding="utf-8", buffering=1) as raw_stream:
+        log_stream = _TimestampedStream(raw_stream)
         with redirect_stdout(log_stream), redirect_stderr(log_stream):
             print("BaseSentinel system-wide collector started under LocalSystem.")
-            return background_worker(args)
+            _apply_audit_policy()
+            try:
+                return background_worker(args)
+            except Exception:
+                traceback.print_exc()
+                return 1
 
 def identity(args) -> int:
     client = _client_from_config()
