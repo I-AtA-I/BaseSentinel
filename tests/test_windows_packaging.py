@@ -180,7 +180,7 @@ def test_task_scheduler_command_times_out_instead_of_waiting_forever(monkeypatch
     try:
         startup._run_schtasks(["/Query", "/TN", "BaseSentinel Agent"])
     except RuntimeError as exc:
-        assert "within 5 seconds" in str(exc)
+        assert f"within {startup._SCHEDULER_TIMEOUT} seconds" in str(exc)
     else:
         raise AssertionError("A Task Scheduler timeout must be reported.")
 
