@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import platform
 import queue as thread_queue
@@ -29,6 +30,36 @@ from basesentinel_agent.storage import AgentConfigStore, default_data_dir
 
 
 _SYSTEM_STARTUP_TASK_NAME = "BaseSentinel Agent"
+
+
+def _gui_settings_path() -> Path:
+    return default_data_dir() / "gui-settings.json"
+
+
+def _load_gui_settings() -> tuple[str, str]:
+    """Return the last applied (batch size, interval) as strings, with safe defaults."""
+    batch, interval = "500", "60"
+    try:
+        data = json.loads(_gui_settings_path().read_text(encoding="utf-8"))
+        saved_batch = int(data["batch_size"])
+        saved_interval = int(data["interval"])
+        if 1 <= saved_batch <= 500 and 5 <= saved_interval <= 86400:
+            batch, interval = str(saved_batch), str(saved_interval)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return batch, interval
+
+
+def _save_gui_settings(batch: int, interval: int) -> None:
+    try:
+        path = _gui_settings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"batch_size": batch, "interval": interval}),
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        _write_endpoint_diagnostic(f"Could not save the collector settings: {exc}")
 
 
 def _asset_path(name: str) -> Path:
@@ -135,8 +166,10 @@ class AgentWindow:
         self.system_install_result_running = False
         self.log_offset = 0
 
-        self.batch_size = tk.StringVar(value="500")
-        self.interval = tk.StringVar(value="60")
+        saved_batch, saved_interval = _load_gui_settings()
+        self.batch_size = tk.StringVar(value=saved_batch)
+        self.interval = tk.StringVar(value=saved_interval)
+        self.pending_settings: tuple[int, int] | None = None
         self.status_text = tk.StringVar(value="Checking agent status…")
         self.status_detail = tk.StringVar(value="No background worker detected")
         self.agent_value = tk.StringVar(value="Not enrolled")
@@ -773,7 +806,7 @@ class AgentWindow:
         )
         tk.Label(
             scope,
-            text="4624  Successful logon\n4625  Failed logon\n4672  Special privileges assigned\n4720  User account created",
+            text="Sign-in, account and group changes\nServices and audit policy changes\nFirewall setting changes\nUSB storage and keyboards\nMicrosoft Defender detections",
             bg=COLORS["panel"],
             fg=COLORS["text"],
             justify="left",
@@ -1155,6 +1188,24 @@ class AgentWindow:
             width=7,
         )
         self.interval_entry.pack(side="left", padx=(8, 0))
+        self.apply_button = ttk.Button(
+            settings,
+            text="Apply settings",
+            style="Secondary.TButton",
+            command=self.apply_settings,
+        )
+        self.apply_button.pack(side="left", padx=(12, 0))
+        ttk.Label(
+            panel,
+            text=(
+                "Interval is the delay between collection cycles; each cycle delivers up to "
+                "one batch of events. For the system-wide collector, Apply settings "
+                "reinstalls it with the new values (Administrator approval required)."
+            ),
+            style="Muted.TLabel",
+            wraplength=430,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 10))
 
         controls = tk.Frame(panel, bg=COLORS["panel"])
         controls.pack(fill="x")
@@ -1549,21 +1600,25 @@ class AgentWindow:
             and not self.background_running
             and not self.system_wide_installed
         )
+        settings_editable = (
+            not self.control_busy
+            and not self.system_install_result_running
+            and self.expected_runtime is None
+            and (self.system_wide_installed or not self.background_running)
+        )
         self.batch_size_select.configure(
-            state=(
-                "readonly"
-                if not self.background_running
-                and not self.system_wide_installed
-                and not self.control_busy
-                else "disabled"
-            )
+            state="readonly" if settings_editable else "disabled"
         )
         self.interval_entry.configure(
+            state="normal" if settings_editable else "disabled"
+        )
+        self.apply_button.configure(
             state=(
                 "normal"
-                if not self.background_running
-                and not self.system_wide_installed
-                and not self.control_busy
+                if settings_editable
+                and self.system_wide_installed
+                and self.config_loaded
+                and idle_task
                 else "disabled"
             )
         )
@@ -1827,6 +1882,7 @@ class AgentWindow:
         if getattr(sys, "frozen", False) and self.system_wide_installed:
             self._run_control("system-start", ["startup-start"])
         elif getattr(sys, "frozen", False):
+            self.pending_settings = (batch, interval)
             self._run_control(
                 "install",
                 [
@@ -1842,6 +1898,49 @@ class AgentWindow:
                 "start",
                 ["start", "--batch-size", str(batch), "--interval", str(interval)],
             )
+
+    def _commit_pending_settings(self) -> None:
+        if self.pending_settings is not None:
+            _save_gui_settings(*self.pending_settings)
+            self.pending_settings = None
+
+    def apply_settings(self) -> None:
+        """Reinstall the system-wide collector with a new interval and batch size."""
+        if not self.system_wide_installed:
+            return
+        try:
+            batch = int(self.batch_size.get())
+            interval = int(self.interval.get())
+            if not 1 <= batch <= 500 or not 5 <= interval <= 86400:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror(
+                "Invalid settings",
+                "Batch must be 1-500 and interval must be 5-86400 seconds.",
+            )
+            return
+        if not messagebox.askyesno(
+            "Apply collector settings",
+            f"The system-wide collector will be restarted with a {interval} second "
+            f"interval and a batch of {batch} events. Windows will ask for "
+            "Administrator approval. Continue?",
+        ):
+            return
+        self.pending_settings = (batch, interval)
+        self._append_activity(
+            f"Applying collector settings (batch {batch}, interval {interval}s).",
+            "info",
+        )
+        self._run_control(
+            "install",
+            [
+                "startup-install",
+                "--batch-size",
+                str(batch),
+                "--interval",
+                str(interval),
+            ],
+        )
 
     def stop_background(self) -> None:
         self._append_activity("Requesting background worker shutdown…", "info")
@@ -2018,6 +2117,7 @@ class AgentWindow:
                         "System-wide collector installation completed.",
                         "success",
                     )
+                    self._commit_pending_settings()
                     self.status_detail.set("System-wide collector installed; verifying Task Scheduler state…")
                 else:
                     details = output or "The elevated installer returned a failure code without details."
